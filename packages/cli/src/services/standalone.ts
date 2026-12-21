@@ -1,6 +1,6 @@
 import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { Deferred, Effect, Schema, Stream } from "effect"
+import { Clock, Deferred, Effect, Exit, Schedule, Schema, Scope, Semaphore, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { randomBytes } from "node:crypto"
 import { selfCommand } from "../util/process"
@@ -13,6 +13,10 @@ type Options = {
 }
 
 const startupDirectory = process.cwd()
+
+// A server that keeps exiting is started again after 1, 2, 4 and 8 seconds, then every 10.
+const restartDelayLimit = 10_000
+const restartDelay = Schedule.min([Schedule.exponential("1 second"), Schedule.spaced(restartDelayLimit)])
 
 function command(password: string, options: Options) {
   const [executable, ...args] = options.command ?? [...selfCommand(), "serve"]
@@ -52,6 +56,7 @@ const makeEndpoint = Effect.fn("cli.standalone.endpoint")(
       url: ready.url,
       auth: { type: "basic" as const, username: "opencode", password },
       pid: proc.pid,
+      running: proc.isRunning,
       exited: proc.exitCode,
     }
   },
@@ -61,5 +66,56 @@ const makeEndpoint = Effect.fn("cli.standalone.endpoint")(
 export function start(options: Options = {}) {
   return makeEndpoint(options)
 }
+
+/** Starts a private server for the caller's scope that can be replaced while the caller keeps running. */
+export const supervise = Effect.fn("cli.standalone.supervise")(function* (options: Options = {}) {
+  const owner = yield* Effect.scope
+  const lock = yield* Semaphore.make(1)
+  let step = yield* Schedule.toStep(restartDelay)
+  let startedAt = 0
+  const launch = Effect.gen(function* () {
+    startedAt = yield* Clock.currentTimeMillis
+    const scope = yield* Scope.fork(owner)
+    const endpoint = yield* start(options).pipe(
+      Scope.provide(scope),
+      Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
+    )
+    return { scope, endpoint }
+  })
+  let current = yield* launch
+  // Both servers would use the same database, so the old one ends before the new one starts.
+  const replace = Effect.gen(function* () {
+    yield* Scope.close(current.scope, Exit.void)
+    current = yield* launch
+  })
+  return {
+    endpoint: current.endpoint,
+    /** Clients call this whenever their event stream ends, which also happens while the server is healthy. */
+    reconnect: () =>
+      lock.withPermits(1)(
+        Effect.gen(function* () {
+          if (yield* current.endpoint.running) return current.endpoint
+          const now = yield* Clock.currentTimeMillis
+          if (now - startedAt >= restartDelayLimit) step = yield* Schedule.toStep(restartDelay)
+          const [, delay] = yield* step(now, undefined).pipe(Effect.orDie)
+          yield* Effect.sleep(delay)
+          yield* replace
+          return current.endpoint
+        }),
+      ),
+    restart: () =>
+      Effect.suspend(() => {
+        const target = current
+        return lock.withPermits(1)(
+          Effect.gen(function* () {
+            // A reconnect that held the lock may have replaced the server already.
+            if (current !== target) return
+            step = yield* Schedule.toStep(restartDelay)
+            yield* replace
+          }),
+        )
+      }),
+  }
+})
 
 export * as Standalone from "./standalone"

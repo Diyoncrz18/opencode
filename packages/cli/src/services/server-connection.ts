@@ -5,7 +5,7 @@ import { Effect, Option, Redacted } from "effect"
 import { Server, Standalone } from "../commands/commands"
 import { Env } from "../env"
 import { ServiceConfig } from "./service-config"
-import { start } from "./standalone"
+import { supervise } from "./standalone"
 import { errorMessage } from "../util/error"
 
 export type Args = {
@@ -19,7 +19,7 @@ export type Args = {
 
 export type Resolved = {
   readonly endpoint: Endpoint
-  readonly service?: ReturnType<typeof managedService>
+  readonly service?: ReturnType<typeof managedService> | Effect.Success<ReturnType<typeof supervise>>
   /** A private server started for this command alone. */
   readonly standalone?: boolean
 }
@@ -48,21 +48,29 @@ export const resolve = Effect.fn("cli.server-connection.resolve")(function* (arg
       )
     return { endpoint } satisfies Resolved
   }
-  if (standalone || (yield* ServiceConfig.read()).disabled === true) {
-    return { endpoint: yield* start(), standalone: true } satisfies Resolved
-  }
+  if (standalone || (yield* ServiceConfig.read()).disabled === true) return yield* resolveStandalone()
 
   const mismatch = args.mismatch ?? "ignore"
   const options = yield* ServiceConfig.options({ checkVersion: mismatch !== "ignore" })
   if (args.autostart === false) {
     const endpoint = yield* Service.discover({ ...options, version: undefined })
-    if (!endpoint) return { endpoint: yield* start(), standalone: true } satisfies Resolved
+    if (!endpoint) return yield* resolveStandalone()
     return { endpoint, service: managedService(options) } satisfies Resolved
   }
   return {
     endpoint: yield* resolveManaged({ ...options, onStart: args.onStart }, mismatch),
     service: managedService(options),
   } satisfies Resolved
+})
+
+/** The terminal's variables for a Session, which a private server has inherited already. */
+export function sessionEnvironment(server: Resolved) {
+  return server.service && !server.standalone ? Env.session() : undefined
+}
+
+const resolveStandalone = Effect.fnUntraced(function* () {
+  const service = yield* supervise()
+  return { endpoint: service.endpoint, service, standalone: true } satisfies Resolved
 })
 
 function managedService(options: EnsureOptions) {

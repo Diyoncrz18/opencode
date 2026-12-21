@@ -13,7 +13,7 @@ import { ServerConnection } from "../src/services/server-connection"
 import { ServiceConfig } from "../src/services/service-config"
 import { isolatedEnv } from "./fixture/environment"
 
-test("resolution groups Effect-native lifecycle operations only for the managed service", async () => {
+test("resolution groups Effect-native lifecycle operations for the managed service but not for an explicit server", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-server-resolution-"))
   const id = "server-resolution-test"
   const server = Bun.serve({
@@ -58,8 +58,31 @@ test("resolution groups Effect-native lifecycle operations only for the managed 
     const explicit = await runPromise(ServerConnection.resolve({ server: server.url.toString() }))
     expect(explicit.endpoint.url).toBe(server.url.toString())
     expect(explicit.service).toBeUndefined()
+
+    // A private server already inherits this terminal's environment.
+    expect(ServerConnection.sessionEnvironment(resolved)).toBeDefined()
+    expect(ServerConnection.sessionEnvironment({ ...resolved, standalone: true })).toBeUndefined()
+    expect(ServerConnection.sessionEnvironment(explicit)).toBeUndefined()
   } finally {
     await server.stop(true)
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("a private server can reconnect and restart for --standalone, a missing service, and a disabled service", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-standalone-connection-"))
+  try {
+    const owner = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixture/standalone-connection.ts")], {
+      cwd: path.join(import.meta.dir, ".."),
+      env: isolatedEnv(root),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const [stdout, stderr] = await Promise.all([new Response(owner.stdout).text(), new Response(owner.stderr).text()])
+    expect(stderr).toBe("")
+    expect(JSON.parse(stdout)).toEqual(Array(3).fill({ standalone: true, reconnect: true, restart: true }))
+  } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
 })
