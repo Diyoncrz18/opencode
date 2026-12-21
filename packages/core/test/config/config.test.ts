@@ -7,6 +7,7 @@ import { Config } from "@opencode/core/config"
 import { ConfigDiscovery } from "@opencode/core/config/discovery"
 import { ConfigHost } from "@opencode/core/config/host"
 import { ConfigIntegration } from "@opencode/core/config/integration"
+import { ConfigManaged } from "@opencode/core/config/managed"
 import { Directory, Document, type Entry, Event, Info } from "@opencode/schema/config"
 import { ConfigModel } from "@opencode/schema/config/model"
 import { ConfigProvider } from "@opencode/schema/config/provider"
@@ -384,6 +385,13 @@ describe("Config", () => {
                 AbsolutePath.make(global),
                 AbsolutePath.make(system),
               ])
+              expect(
+                entries.flatMap((entry) =>
+                  entry instanceof ConfigManaged.Document || entry instanceof ConfigManaged.Directory
+                    ? [entry.path]
+                    : [],
+                ),
+              ).toEqual([AbsolutePath.make(path.join(system, "opencode.json")), AbsolutePath.make(system)])
               expect(Config.latest(entries, "shell")).toBe("system")
               expect(Config.latest(entries, "username")).toBe("system-user")
               expect(ManagedPolicy.decision(ManagedPolicy.statements(entries), "tool.use", "shell:ls")).toBe("deny")

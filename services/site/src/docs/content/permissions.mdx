@@ -87,7 +87,9 @@ This matches both `git status` and `git status --short`.
 
 OpenCode combines rules in order and uses the last match. Lower-priority
 configuration is loaded first, global rules are appended next, and agent rules
-are appended last.
+are appended after them. Rules from
+[managed configuration](/config#locations) are appended last, so user and
+project agents cannot override them.
 
 ```jsonc
 {

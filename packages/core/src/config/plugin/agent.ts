@@ -1,5 +1,6 @@
 export * as ConfigAgentPlugin from "./agent.js"
 
+import type { AgentEditor } from "@opencode/plugin/effect/agent"
 import { define } from "@opencode/plugin/effect/plugin"
 import { Document, Info, type Entry } from "@opencode/schema/config"
 import { ConfigAgent } from "@opencode/schema/config/agent"
@@ -7,6 +8,7 @@ import path from "path"
 import { Effect, Result, SchemaIssue, SchemaParser } from "effect"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
+import { ConfigManaged } from "../managed.js"
 import { ConfigMarkdown } from "../markdown.js"
 import { ConfigEntryObserver } from "./entry-observer.js"
 import { FSUtil } from "@opencode/util/fs-util"
@@ -48,7 +50,15 @@ export const Plugin = define({
           Effect.flatMap((content) => (content ? decode(file, content) : Effect.succeed(undefined))),
           Effect.orElseSucceed(() => undefined),
         ),
-      ).pipe(Effect.map((documents) => documents.filter((document): document is Document => document !== undefined)))
+      ).pipe(
+        Effect.map((documents) =>
+          documents
+            .filter((document): document is Document => document !== undefined)
+            .map((document) =>
+              entry instanceof ConfigManaged.Directory ? new ConfigManaged.Document(document) : document,
+            ),
+        ),
+      )
     })
     const load = Effect.fn("ConfigAgentPlugin.load")(function* () {
       return yield* Effect.forEach(yield* config.entries(), loadEntry).pipe(Effect.map((documents) => documents.flat()))
@@ -60,18 +70,18 @@ export const Plugin = define({
       load,
       reload: ctx.agent.reload(),
     })
-    yield* ctx.agent.transform((editor) => {
+    // Applies the documents' top-level rules, then their agents. `inherited` holds the top-level rules of the layers
+    // below, for agents this layer creates.
+    const applyLayer = (editor: AgentEditor, documents: readonly Document[], inherited: Permission.Ruleset) => {
       const permissions = expandPermissions(
-        loaded.documents.flatMap((document) => document.info.permissions ?? []),
+        documents.flatMap((document) => document.info.permissions ?? []),
         global.home,
       )
-      const configuredDefault = Config.latest(loaded.documents, "default_agent")
-      if (configuredDefault !== undefined) editor.default(Agent.ID.make(configuredDefault))
       for (const current of editor.list()) {
         editor.update(current.id, (agent) => agent.permissions.push(...permissions))
       }
 
-      for (const document of loaded.documents) {
+      for (const document of documents) {
         for (const [id, item] of Object.entries(document.info.agents ?? {})) {
           const agentID = Agent.ID.make(id)
           if (item.disabled) {
@@ -81,7 +91,7 @@ export const Plugin = define({
 
           const exists = editor.get(agentID) !== undefined
           editor.update(agentID, (agent) => {
-            if (!exists) agent.permissions.push(...permissions)
+            if (!exists) agent.permissions.push(...inherited, ...permissions)
             if (item.model !== undefined)
               agent.model = {
                 id: item.model.model,
@@ -104,6 +114,19 @@ export const Plugin = define({
           })
         }
       }
+      return permissions
+    }
+    yield* ctx.agent.transform((editor) => {
+      const configuredDefault = Config.latest(loaded.documents, "default_agent")
+      if (configuredDefault !== undefined) editor.default(Agent.ID.make(configuredDefault))
+      // The last matching rule wins, so managed documents go last: no user or project agent rule can override them.
+      const isManaged = (document: Document) => document instanceof ConfigManaged.Document
+      const inherited = applyLayer(
+        editor,
+        loaded.documents.filter((document) => !isManaged(document)),
+        [],
+      )
+      applyLayer(editor, loaded.documents.filter(isManaged), inherited)
     })
   }),
 })

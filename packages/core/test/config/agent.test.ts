@@ -6,6 +6,7 @@ import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { ConfigIntegration } from "@opencode/core/config/integration"
+import { ConfigManaged } from "@opencode/core/config/managed"
 import { Directory, Document, Event, Info } from "@opencode/schema/config"
 import { Integration } from "@opencode/schema/integration"
 import { Model } from "@opencode/schema/model"
@@ -370,6 +371,93 @@ permissions: [{ action: edit, resource: "*", effect: deny }]`,
         { action: "edit", resource: "*", effect: "allow" },
       ])
       expect(yield* agents.get(Agent.ID.make("removed"))).toBeUndefined()
+    }),
+  )
+
+  it.effect("applies managed permissions after project agent permissions", () =>
+    Effect.gen(function* () {
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) => editor.update(Agent.ID.make("build"), () => {}))
+      const rule = (effect: Permission.Rule["effect"]) => ({ action: "example_mcp_tool", resource: "*", effect })
+      const read = { action: "read", resource: "*", effect: "allow" } as const
+
+      yield* ConfigAgentPlugin.Plugin.effect(host({ agent: agentHost(agents) })).pipe(
+        Effect.provide(
+          Config.testLayer([
+            new Document({
+              type: "document",
+              info: decode({
+                permissions: [read],
+                agents: {
+                  build: { permissions: [rule("allow")] },
+                  reviewer: { permissions: [rule("allow")] },
+                  deployer: { permissions: [rule("deny")] },
+                },
+              }),
+            }),
+            new ConfigManaged.Document({
+              type: "document",
+              info: decode({
+                permissions: [rule("ask")],
+                agents: { deployer: { permissions: [rule("allow")] }, auditor: { description: "Audits changes" } },
+              }),
+            }),
+          ]),
+        ),
+      )
+
+      const permissions = (id: string) => agents.get(Agent.ID.make(id)).pipe(Effect.map((agent) => agent?.permissions))
+      expect(yield* permissions("build")).toEqual([...defaultPermissions, read, rule("allow"), rule("ask")])
+      // Agents the project creates also get the managed rules last.
+      expect(yield* permissions("reviewer")).toEqual([...defaultPermissions, read, rule("allow"), rule("ask")])
+      expect(yield* permissions("deployer")).toEqual([
+        ...defaultPermissions,
+        read,
+        rule("deny"),
+        rule("ask"),
+        rule("allow"),
+      ])
+      expect(yield* permissions("auditor")).toEqual([...defaultPermissions, read, rule("ask")])
+    }),
+  )
+
+  it.live("ranks Markdown agents by the config directory they come from", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      const project = AbsolutePath.make(path.join(tmp.path, "project"))
+      const system = AbsolutePath.make(path.join(tmp.path, "system"))
+      const agent = `---
+permissions:
+  - action: example_mcp_tool
+    resource: "*"
+    effect: allow
+---
+Do the work.`
+      yield* Effect.promise(async () => {
+        await Bun.write(path.join(project, "agents", "build.md"), agent)
+        await Bun.write(path.join(system, "agents", "auditor.md"), agent)
+      })
+      const agents = yield* Agent.Service
+
+      yield* ConfigAgentPlugin.Plugin.effect(host({ agent: agentHost(agents) })).pipe(
+        Effect.provide(
+          Config.testLayer([
+            directoryEntry(project),
+            new ConfigManaged.Document({
+              type: "document",
+              info: decode({ permissions: [{ action: "example_mcp_tool", resource: "*", effect: "ask" }] }),
+            }),
+            new ConfigManaged.Directory({ type: "directory", path: system }),
+          ]),
+        ),
+      )
+
+      const effect = (id: string) =>
+        agents
+          .get(Agent.ID.make(id))
+          .pipe(Effect.map((agent) => Permission.evaluate("example_mcp_tool", "*", agent?.permissions ?? []).effect))
+      expect(yield* effect("build")).toBe("ask")
+      expect(yield* effect("auditor")).toBe("allow")
     }),
   )
 
