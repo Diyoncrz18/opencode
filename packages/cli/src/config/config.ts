@@ -6,6 +6,7 @@ import { Context, Effect, FileSystem, Layer, Option, Schema } from "effect"
 import { produce, type Draft } from "immer"
 import { applyEdits, modify, parse, type ParseError } from "jsonc-parser"
 import path from "path"
+import { ConfigJsonc } from "./jsonc"
 import { ConfigMigration } from "./migrate"
 import { Info, normalizeLegacyTabs, SchemaURL } from "./schema"
 
@@ -95,19 +96,24 @@ export const layer = Layer.effect(
           const next = produce(current, update)
           const edits = changes(current, next)
           if (!edits.length) return current
-          const text = (yield* read) ?? JSON.stringify({ $schema: SchemaURL }, null, 2)
+          const unique = ConfigJsonc.removeOverridden(
+            (yield* read) ?? JSON.stringify({ $schema: SchemaURL }, null, 2),
+            edits.map((edit) => edit.path),
+          )
           const updated = edits.reduce(
             (text, edit) =>
               applyEdits(
                 text,
                 modify(text, edit.path, edit.value, { formattingOptions: { tabSize: 2, insertSpaces: true } }),
               ),
-            text,
+            unique.text,
           )
           const errors: ParseError[] = []
           const config = Option.getOrUndefined(decode(parse(updated, errors, { allowTrailingComma: true })))
           if (errors.length || config === undefined) return yield* Effect.fail(new Error("Invalid CLI config update"))
           yield* write(updated.endsWith("\n") ? updated : updated + "\n")
+          if (unique.keys.length)
+            yield* Effect.logWarning("removed overridden duplicate keys from cli config", { keys: unique.keys })
           last = merge(config, content)
           return last
         }),

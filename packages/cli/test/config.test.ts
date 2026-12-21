@@ -596,6 +596,63 @@ test("updates a config draft while preserving JSONC comments", async () => {
   expect(await Bun.file(path.join(directory.path, "cli.json")).text()).toContain("// Keep this comment")
 })
 
+test.each([
+  ["two blocks", `"session": { "thinking": "show", "tps": false },\n  "session": { "image_preview": true }`],
+  ["three blocks", `"session": { "tps": false },\n  "session": {},\n  "session": { "image_preview": true }`],
+  ["a key repeated in one block", `"session": { "thinking": "hide", "image_preview": true, "thinking": "show" }`],
+  [
+    "a key repeated in the last of two blocks",
+    `"session": {},\n  "session": { "thinking": "hide", "thinking": "show", "image_preview": true }`,
+  ],
+])("applies a session setting when cli.json has duplicate keys: %s", async (_, session) => {
+  await using directory = await tmpdir()
+  const file = path.join(directory.path, "cli.json")
+  const before = `{\n  // Keep this comment\n  "custom": { "value": 1, "value": 2 },\n  `
+  const after = `, // And this one\n  "diffs": { "wrap": "none" },\n  "diffs": { "wrap": "word" },\n}\n`
+  await Bun.write(file, before + session + after)
+
+  const config = await run(
+    directory.path,
+    Effect.gen(function* () {
+      const service = yield* Config.Service
+      yield* service.update((draft) => {
+        draft.session = { ...draft.session, thinking: "hide" }
+      })
+      return yield* service.get()
+    }),
+  )
+
+  expect(config).toEqual({ session: { image_preview: true, thinking: "hide" }, diffs: { wrap: "word" } })
+  const text = await Bun.file(file).text()
+  expect(text.match(/"session"|"thinking"/g)).toEqual([`"session"`, `"thinking"`])
+  expect(text).toStartWith(before)
+  expect(text).toEndWith(after)
+})
+
+test.each([
+  ["one list", ""],
+  ["two lists", `"plugins": ["old"],\n  `],
+])("keeps the current plugins when adding one to cli.json: %s", async (_, duplicate) => {
+  await using directory = await tmpdir()
+  const file = path.join(directory.path, "cli.json")
+  const plugins = ["first", { package: "second", options: { rules: [{ name: "a" }] } }]
+  await Bun.write(file, `{\n  ${duplicate}"plugins": ${JSON.stringify(plugins)}\n}\n`)
+
+  const config = await run(
+    directory.path,
+    Effect.gen(function* () {
+      const service = yield* Config.Service
+      yield* service.update((draft) => {
+        draft.plugins = [...(draft.plugins ?? []), "third"]
+      })
+      return yield* service.get()
+    }),
+  )
+
+  expect(config).toEqual({ plugins: [...plugins, "third"] })
+  expect((await Bun.file(file).text()).match(/"plugins"/g)).toHaveLength(1)
+})
+
 async function waitForFile(file: string, exited: Promise<number>, stderr: Promise<string>, timeoutMs = 20_000) {
   const state = { done: false }
   const outcome = await Promise.race([
